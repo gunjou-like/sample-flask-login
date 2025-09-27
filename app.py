@@ -1,6 +1,7 @@
 import uuid
-from flask import Flask, redirect, url_for, request, session, abort
-from flask.helpers import make_response
+import sqlite3
+# g をインポートし、リクエストコンテキストでデータベース接続を管理
+from flask import Flask, redirect, url_for, request, g
 from flask_login import (
     LoginManager,
     UserMixin,
@@ -9,6 +10,11 @@ from flask_login import (
     login_required,
     current_user,
 )
+
+# --- 0. データベース構成 ---
+# アプリケーションのルートディレクトリに 'app.db' を作成
+# (無料ホスティングで永続化が難しい場合は、外部DBへの移行が必要です)
+DATABASE = 'app.db'
 
 # --- 1. アプリケーションと構成の初期化 ---
 app = Flask(__name__)
@@ -19,12 +25,48 @@ app.config['DEBUG'] = True
 # Flask-Loginの初期化
 login_manager = LoginManager()
 login_manager.init_app(app)
-# 未ログイン時にリダイレクトする先のビュー関数名を設定
 login_manager.login_view = 'login_page'
-# 未ログイン時のメッセージを日本語に設定
 login_manager.login_message = "このページにアクセスするにはログインが必要です。"
 
-# --- 2. ユーザーモデルとダミーデータベース ---
+# --- データベース接続ヘルパー関数 ---
+
+def get_db():
+    """リクエストごとにデータベース接続を取得し、gに保存する"""
+    db = getattr(g, '_database', None)
+    if db is None:
+        # DB接続を取得し、行を辞書形式で取得できるように設定
+        db = g._database = sqlite3.connect(DATABASE)
+        db.row_factory = sqlite3.Row # 結果をカラム名でアクセスできるようにする
+    return db
+
+def close_db(exception):
+    """リクエスト終了時にデータベース接続を閉じる"""
+    db = getattr(g, '_database', None)
+    if db is not None:
+        db.close()
+
+def init_db():
+    """データベーススキーマを初期化する"""
+    with app.app_context():
+        db = get_db()
+        # user_dataテーブルを作成 (user_idは認証マップと紐づく)
+        db.execute('''
+            CREATE TABLE IF NOT EXISTS user_data (
+                user_id INTEGER PRIMARY KEY,
+                score INTEGER NOT NULL,
+                level INTEGER NOT NULL
+            );
+        ''')
+        db.commit()
+
+# アプリケーションの終了時にデータベース接続を閉じるように登録
+app.teardown_appcontext(close_db)
+
+# サーバー起動時にデータベースを初期化
+init_db()
+
+
+# --- 2. ユーザーモデルとダミーデータベース (認証用) ---
 
 # UserMixinを継承し、Flask-Loginに必要なプロパティを追加
 class User(UserMixin):
@@ -37,10 +79,9 @@ class User(UserMixin):
     def get_id(self):
         return str(self.id)
 
-# ダミーのユーザーデータ (SQLiteの代わりに利用)
-# 実際にはここでデータベースとのやり取りが発生します。
+# ダミーのユーザーデータ (認証の確認のみに使用 - 実際はDBに保存すべき)
 USER_ID_MAP = {
-    1: User(1, "testuser", "password123"), # パスワードは「password123」
+    1: User(1, "testuser", "password123"),
     2: User(2, "admin", "adminpass"),
 }
 # ユーザー名からユーザーオブジェクトを引くためのマップ
@@ -48,16 +89,13 @@ USERNAME_MAP = {u.username: u for u in USER_ID_MAP.values()}
 
 
 # ユーザーIDからユーザーオブジェクトをロードする関数
-# セッションからユーザーIDが取り出されるたびにFlask-Loginがこれを呼び出します。
 @login_manager.user_loader
 def load_user(user_id):
     """ユーザーIDに基づいてユーザーオブジェクトを返す"""
-    # ★修正点: user_id (セッションから来る文字列) をintに変換してUSER_ID_MAP (intキー) を検索する必要があります。
     try:
         user_id_int = int(user_id)
         return USER_ID_MAP.get(user_id_int)
     except ValueError:
-        # IDが有効な数値でない場合はNoneを返す
         return None
 
 # --- 3. HTML テンプレート（単一ファイル構成のためPython内で定義） ---
@@ -71,7 +109,7 @@ def render_html(title, body_content, current_user_status):
     header_content = f"""
         <header class="bg-gray-800 text-white p-4 shadow-lg rounded-t-lg">
             <div class="container mx-auto flex justify-between items-center">
-                <h1 class="text-2xl font-bold">Flask-Login デモアプリ</h1>
+                <h1 class="text-2xl font-bold">Flask-Login + SQLite デモ</h1>
                 <div class="space-x-4">
                     <a href="{url_for('home')}" class="hover:text-yellow-400 transition">ホーム</a>
                     <a href="{url_for('dashboard')}" class="hover:text-yellow-400 transition">ダッシュボード</a>
@@ -143,7 +181,7 @@ def home():
 def login_page():
     """ログイン画面とログイン処理"""
     if current_user.is_authenticated:
-        return redirect(url_for('dashboard')) # ログイン済みならダッシュボードへ
+        return redirect(url_for('dashboard'))
 
     message = ""
     if request.method == 'POST':
@@ -158,7 +196,7 @@ def login_page():
             # ログイン成功
             login_user(user, remember=remember)
             
-            # nextパラメータがあれば、そのページにリダイレクトする (セキュリティ対策としてis_safe_urlチェックが理想的だがデモでは省略)
+            # nextパラメータがあれば、そのページにリダイレクトする 
             next_page = request.args.get('next')
             return redirect(next_page or url_for('dashboard'))
         else:
@@ -196,10 +234,34 @@ def login_page():
 @app.route('/dashboard')
 @login_required # ★これが保護のコア機能★
 def dashboard():
-    """ログインが必須の保護されたページ (ゲームロジックなどが配置される想定)"""
-    is_authenticated = current_user.is_authenticated
-    username = current_user.username if is_authenticated else "ゲスト"
-    user_id = current_user.id if is_authenticated else "N/A"
+    """ログインが必須の保護されたページで、SQLiteからユーザーデータを読み込む"""
+    user_id = current_user.id
+    username = current_user.username
+    db = get_db()
+    
+    # ユーザーのゲームデータを取得
+    cursor = db.execute(
+        "SELECT score, level FROM user_data WHERE user_id = ?", 
+        (user_id,)
+    )
+    user_data = cursor.fetchone()
+
+    # データが存在しない場合は、初期データを挿入する
+    if user_data is None:
+        initial_score = 0
+        initial_level = 1
+        db.execute(
+            "INSERT INTO user_data (user_id, score, level) VALUES (?, ?, ?)",
+            (user_id, initial_score, initial_level)
+        )
+        db.commit()
+        # 挿入したデータを表示用に使用
+        score = initial_score
+        level = initial_level
+    else:
+        # 既存のデータを表示用に使用
+        score = user_data['score']
+        level = user_data['level']
 
     status_tag = f"""
         {username} 様
@@ -207,23 +269,37 @@ def dashboard():
     """
     
     content = f"""
-        <h2 class="text-3xl font-semibold mb-4 text-green-700">🎉 認証成功！ダッシュボードへようこそ！</h2>
+        <h2 class="text-3xl font-semibold mb-4 text-green-700">🎉 ダッシュボードへようこそ！</h2>
         <p class="mb-6 text-lg text-gray-700">
-            あなたは正常にログインしました。このページは <strong>@login_required</strong> デコレーターによって保護されています。
+            ここはユーザーIDと紐づいた**SQLiteデータベース**からデータを取得・表示しています。
         </p>
+        
+        <div class="bg-indigo-50 p-6 rounded-lg border border-indigo-200 shadow-md mb-6">
+            <h3 class="text-xl font-bold text-indigo-800 mb-3">🎮 ユーザーゲームデータ</h3>
+            <div class="grid grid-cols-2 gap-4">
+                <div class="p-3 bg-white rounded-lg border">
+                    <p class="text-sm text-gray-500">現在のスコア</p>
+                    <p class="text-3xl font-extrabold text-indigo-600">{score}</p>
+                </div>
+                <div class="p-3 bg-white rounded-lg border">
+                    <p class="text-sm text-gray-500">レベル</p>
+                    <p class="text-3xl font-extrabold text-indigo-600">{level}</p>
+                </div>
+            </div>
+            <p class="mt-4 text-xs text-gray-600">
+                (データが存在しなかった場合、スコア 0、レベル 1 で初期化されます)
+            </p>
+        </div>
+
         <div class="bg-green-50 p-6 rounded-lg border border-green-200">
-            <p class="font-medium text-green-800">現在のユーザー情報:</p>
+            <p class="font-medium text-green-800">認証情報:</p>
             <ul class="mt-2 text-gray-700 space-y-1">
                 <li><strong>ユーザー名:</strong> {username}</li>
-                <li><strong>ユーザーID (セッション識別子):</strong> {user_id}</li>
-                <li><strong>is_authenticated:</strong> {current_user.is_authenticated}</li>
+                <li><strong>ユーザーID:</strong> {user_id}</li>
             </ul>
         </div>
-        <p class="mt-6 text-gray-600">
-            この領域に、あなたのゲームのステータスや、ユーザー固有のデータ管理ロジックを実装できます。
-        </p>
     """
-    return render_html("ダッシュボード (保護)", content, status_tag)
+    return render_html("ダッシュボード (データ連携済み)", content, status_tag)
 
 
 @app.route('/logout')
@@ -233,14 +309,11 @@ def logout_page():
     logout_user()
     return redirect(url_for('home'))
 
-# エラーハンドリング: 未ログインで保護されたページにアクセスした場合
 @login_manager.unauthorized_handler
 def unauthorized():
     """未認証のアクセスがあった場合の処理"""
-    # ログインページにリダイレクトし、次にアクセスしたかったページ (next) をパラメータとして渡す
     return redirect(url_for('login_page', next=request.path))
 
 if __name__ == '__main__':
     # 開発サーバーの実行
-    # 本番環境では WSGI サーバー (Gunicornなど) を使用します
     app.run(debug=True)
